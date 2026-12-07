@@ -58,12 +58,13 @@ class FakeTelnyx:
 class Shared:
     def __init__(self, store, clock, cap_a: int = 5, **kw) -> None:
         self.store, self.clock = store, clock
+        overrides_raw = kw.pop("overrides_raw", None) or overrides(cap_a)
         self.key = Ed25519PrivateKey.generate()
         pub = base64.b64encode(self.key.public_key().public_bytes(
             Encoding.Raw, PublicFormat.Raw)).decode()
         self.rt, self.tx = FakeRealtime(), FakeTelnyx()
         self.settings = BridgeSettings(
-            shared=True, signing_key=KEY, overrides_raw=overrides(cap_a),
+            shared=True, signing_key=KEY, overrides_raw=overrides_raw,
             public_base_url=BASE, openai_api_key="sk-test",
             telnyx_api_key="KEY-test", telnyx_connection_id="conn-1", telnyx_public_key=pub,
             caller_number="+17175550100", tick_s=0.01, token_ttl_s=60.0, start_timeout_s=3.0,
@@ -1204,3 +1205,94 @@ def test_the_disclosure_names_who_the_call_is_for_never_a_placeholder(sb):
     body["brief"]["facts"] = {}
     r = sb.put("c2", body=body)
     assert r.status_code == 422 and r.json()["error"]["code"] == "name_required"
+
+
+# ---- trusted front-door forwarder (enckequity/teamshift#8996) ----------------------------
+FWD = "fwd-" + "f" * 40
+GW, GW2, GW_OFF = "gw-0123456789ab", "gw-ba9876543210", "gw-000000000000"
+
+
+def fwd(gw: str = GW, key: str = FWD) -> dict[str, str]:
+    return {"Authorization": f"Bearer {key}", "X-TeamShift-Instance": gw}
+
+
+def forwarded(store, clock, **kw) -> Shared:
+    ov = json.dumps({GW: {"daily_cap": 2}, GW_OFF: {"disabled": True}})
+    return Shared(store, clock, forwarder_key=FWD, overrides_raw=ov, **kw)
+
+
+def fput(sb: Shared, cid: str, gw: str = GW, key: str = FWD, **kw):
+    return sb.client.put(f"/v1/calls/{cid}", json=sb.body(cid, **kw), headers=fwd(gw, key))
+
+
+def test_forwarder_places_a_call_as_the_verified_gw_id_on_the_shared_line(store, clock):
+    sb = forwarded(store, clock)
+    r = fput(sb, "c1")
+    assert r.status_code == 201, r.text
+    assert sb.client.get("/v1/calls/c1/updates", headers=fwd()).status_code == 200
+    assert sb.client.get("/v1/calls/c1/updates", headers=fwd(GW2)).status_code == 404  # another gw id sees nothing
+    dial = [b for p, b in sb.tx.posts if p == "/calls"][0]
+    assert dial["from"] == "+17175550100"  # no verified caller ID on this path
+
+
+def test_forwarder_wrong_key_and_bad_instance_are_401(store, clock):
+    sb = forwarded(store, clock)
+    for headers in (fwd(key="fwd-" + "e" * 40), {"Authorization": f"Bearer {FWD}"}, fwd("gw-ZZ"), fwd("t-0123456789"),
+                    fwd(GW + "0"), fwd("wa"), {**fwd(), "Authorization": f"Basic {FWD}"}):
+        r = sb.client.put("/v1/calls/c1", json=sb.body("c1"), headers=headers)
+        assert (r.status_code, r.json()["error"]["code"]) == (401, "unauthorized"), headers
+    assert not sb.tx.posts
+
+
+def test_forwarder_is_off_without_a_key_and_with_a_short_one(store, clock):
+    sb = Shared(store, clock)  # no forwarder_key credential
+    assert fput(sb, "c1").status_code == 401
+    short = auth.Authenticator(signing_key=KEY, auth_url="", overrides={}, clock=clock, forwarder_key="short")
+    assert not short.forwarded("Bearer short") and short.check("Bearer short", "", GW) == (None, "unauthorized")
+
+
+def test_a_bridge_token_cannot_name_a_gw_workspace(sb):
+    assert sb.client.get("/v1/health", headers={"Authorization": f"Bearer {auth.mint(KEY, GW)}"}).status_code == 401
+
+
+def test_forwarder_keeps_every_limit(store, clock):
+    sb = forwarded(store, clock)
+    for number in ("911", "+19005551234", "988"):
+        assert fput(sb, "cx", number=number).json()["error"]["code"] == "blocked_number"
+    assert fput(sb, "cx", number="+12125550999").json()["error"]["code"] == "not_allowlisted"
+    r = fput(sb, "cd", gw=GW_OFF)
+    assert (r.status_code, r.json()["error"]["code"]) == (403, "workspace_disabled")
+    iid = fput(sb, "c1").json()["bridge_call_id"]
+    r = fput(sb, "c2", number=OTHER_NUMBER)
+    assert (r.status_code, r.json()["error"]["code"]) == (422, "active_call")
+    sb.end(iid, "user_busy")
+    clock.advance(120)
+    iid = fput(sb, "c3", number=OTHER_NUMBER).json()["bridge_call_id"]
+    sb.end(iid, "user_busy")
+    clock.advance(120)
+    r = fput(sb, "c4")
+    assert (r.status_code, r.json()["error"]["code"]) == (422, "daily_cap")  # the gw id's own cap (2)
+    assert fput(sb, "c5", gw=GW2).status_code == 201  # another workspace has its own
+
+
+def test_forwarder_gw_id_is_the_allowance_key(store, clock, monkeypatch):
+    room = Room(seconds=300)
+    monkeypatch.setattr(v1.urllib.request, "urlopen", room)
+    sb = forwarded(store, clock, room_url="http://127.0.0.1:8788/_internal/member-outbound", room_key="k-room")
+    iid = fput(sb, "c1").json()["bridge_call_id"]
+    assert room.sent[0][0] == {"action": "admit", "workspace": GW, "call_id": iid}
+    room2 = Room(seconds=0)
+    monkeypatch.setattr(v1.urllib.request, "urlopen", room2)
+    sb2 = forwarded(store, clock, room_url="http://127.0.0.1:8788/_internal/member-outbound", room_key="k-room")
+    r = fput(sb2, "c9", gw=GW2)
+    assert (r.status_code, r.json()["error"]["code"]) == (422, "month_cap")
+
+
+def test_usage_tokens_ignore_the_instance_header(clock):
+    name, token = "t-0123456789", "ts_usg_" + "a" * 64
+    authn = auth.Authenticator(signing_key=KEY, auth_url="http://auth.test", overrides={}, clock=clock, forwarder_key=FWD,
+                               http_get=lambda url, h, t: (200, '{"front_door_instance": "gw-111111111111"}'))
+    ws, code = authn.check(f"Bearer {token}", name, GW)
+    assert code == "" and ws.name == name and ws.gateway == "gw-111111111111"
+    ws, code = authn.check(f"Bearer {TOKEN_A}", "", GW)  # a bridge token: the header is not consulted either
+    assert code == "" and ws.name == "wa" and ws.gateway == ""

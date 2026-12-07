@@ -33,6 +33,11 @@ credential, so no request body names a workspace. The bridge accepts two credent
    and 8 at a time (`503` when all 8 are busy). A token that verified in the last 24 hours
    (up to 10,000 remembered, oldest dropped first) re-verifies outside that budget and the
    per-address count, so junk traffic cannot lock out working workspaces; a `401` forgets it. With the auth URL unset this path is off.
+3. **Trusted forwarder** `Bearer <forwarder key>` plus `X-TeamShift-Instance: gw-<12 hex>`. A front door that has already
+   verified the workspace's own proof forwards its requests with the forwarder key (credential file `forwarder_key`, at least
+   32 characters, compared in constant time) and the verified gw id. The gw id is the workspace and its allowance key; there
+   is no lookup, and calls use the shared line. A missing or malformed instance header is `401`, and a bridge token can never
+   name a `gw-` workspace. With no `forwarder_key` file this path is off. Every limit below applies unchanged.
 
 A workspace marked `disabled` in the overrides gets `403 workspace_disabled`.
 
@@ -207,8 +212,8 @@ does not need it. It writes only to its SQLite file (default `/data/phone-bridge
 so it runs with a read-only root filesystem as an unprivileged user.
 
 Secrets are read only from files in `$CREDENTIALS_DIRECTORY`, never from plain env:
-`openai_api_key`, `telnyx_api_key`, `telnyx_public_key` (base64 Ed25519 webhook key) and
-`bridge_signing_key`. A missing file is logged by name; `/healthz` stays up and new calls get
+`openai_api_key`, `telnyx_api_key`, `telnyx_public_key` (base64 Ed25519 webhook key),
+`bridge_signing_key` and, optionally, `forwarder_key` (the trusted forwarder path above). A missing file is logged by name; `/healthz` stays up and new calls get
 `503 not_configured`.
 
 Run one process: at startup it hangs up and fails every call an earlier process left live
