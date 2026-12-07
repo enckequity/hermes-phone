@@ -23,7 +23,7 @@ SHARED_PORT = 8790
 # Shared bridge secrets: one file each under $CREDENTIALS_DIRECTORY, never plain env.
 CRED_FILES = {"openai_api_key": "openai_api_key", "telnyx_api_key": "telnyx_api_key",
               "telnyx_public_key": "telnyx_public_key", "signing_key": "bridge_signing_key",
-              "room_key": "member_pin_key"}
+              "room_key": "member_pin_key", "forwarder_key": "forwarder_key"}
 
 
 def _read_creds(directory: str) -> dict[str, str]:
@@ -90,6 +90,7 @@ class BridgeSettings:
     # shared multi-tenant bridge (docs/BRIDGE_API.md), placing calls through Telnyx
     shared: bool = False  # multi-tenant /v1 surface only (see shared.py)
     signing_key: str = ""  # HMAC key for <workspace>.<sig> tokens
+    forwarder_key: str = ""  # the trusted front-door forwarder's bearer (credential forwarder_key); "" = that path off
     auth_url: str = ""  # HERMES_PHONE_BRIDGE_AUTH_URL: usage-token check; unset = path off
     overrides_raw: str = ""  # HERMES_PHONE_BRIDGE_OVERRIDES: JSON object or a path to one
     inbound_enabled: bool = False  # HERMES_PHONE_BRIDGE_INBOUND=1 mounts the inbound stub
@@ -153,6 +154,7 @@ class BridgeSettings:
             telnyx_api_key=creds["telnyx_api_key"],
             telnyx_public_key=creds["telnyx_public_key"],
             signing_key=creds["signing_key"],
+            forwarder_key=creds["forwarder_key"],
             auth_url=(env.get("HERMES_PHONE_BRIDGE_AUTH_URL") or "").strip(),
             overrides_raw=env.get("HERMES_PHONE_BRIDGE_OVERRIDES") or "",
             room_url=_room_url(env.get("HERMES_PHONE_BRIDGE_ROOM_URL")),
@@ -187,8 +189,8 @@ class BridgeSettings:
             need = {"credential telnyx_api_key": self.telnyx_api_key,
                     "credential telnyx_public_key": self.telnyx_public_key,
                     "credential openai_api_key": self.openai_api_key,
-                    "credential bridge_signing_key or HERMES_PHONE_BRIDGE_AUTH_URL":
-                        self.signing_key or self.auth_url,
+                    "credential bridge_signing_key, credential forwarder_key or HERMES_PHONE_BRIDGE_AUTH_URL":
+                        self.signing_key or self.forwarder_key or self.auth_url,
                     "TELNYX_CONNECTION_ID": self.telnyx_connection_id,
                     "HERMES_PHONE_CALLER_NUMBER": self.caller_number,
                     "HERMES_PHONE_BRIDGE_PUBLIC_URL": self.public_base_url}
