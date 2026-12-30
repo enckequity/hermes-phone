@@ -110,11 +110,11 @@ def test_bridge_routes_usage_token(fake, tmp_path, monkeypatch):
     assert (r.status_code, r.json()["error"]["code"]) == (503, "auth_unavailable")
 
 
-def factory_client(tmp_path, monkeypatch, **env) -> TestClient:
+def factory_client(tmp_path, monkeypatch, extra_creds: tuple[str, ...] = (), **env) -> TestClient:
     creds = tmp_path / "creds"
     creds.mkdir()
-    for name in ("openai_api_key", "telnyx_api_key", "telnyx_public_key", "bridge_signing_key"):
-        (creds / name).write_text(f"value-of-{name}\n")
+    for name in ("openai_api_key", "telnyx_api_key", "telnyx_public_key", "bridge_signing_key", *extra_creds):
+        (creds / name).write_text(f"value-of-{name}-{'x' * 32}\n" if name == "forwarder_key" else f"value-of-{name}\n")
     base = {"CREDENTIALS_DIRECTORY": str(creds), "HERMES_PHONE_DB_PATH": str(tmp_path / "b.db"),
             "HERMES_PHONE_BRIDGE_PUBLIC_URL": "https://voice.example/bridge/phone",
             "TELNYX_CONNECTION_ID": "conn", "HERMES_PHONE_CALLER_NUMBER": "+15555550100"}
@@ -142,3 +142,16 @@ def test_factory_ignores_secrets_in_plain_env(tmp_path, monkeypatch):
     s = BridgeSettings.from_shared_env()
     assert s.openai_api_key == "" and s.telnyx_api_key == ""
     assert "credential openai_api_key" in s.missing_env()
+
+
+def test_factory_reads_the_forwarder_key_file(tmp_path, monkeypatch):
+    client = factory_client(tmp_path, monkeypatch, extra_creds=("forwarder_key",))
+    h = {"Authorization": f"Bearer value-of-forwarder_key-{'x' * 32}", "X-TeamShift-Instance": "gw-0123456789ab"}
+    assert client.get("/bridge/phone/v1/health", headers=h).status_code == 200
+    assert client.get("/bridge/phone/v1/health", headers={**h, "X-TeamShift-Instance": "gw-nope"}).status_code == 401
+
+
+def test_factory_without_a_forwarder_key_file_keeps_that_path_off(tmp_path, monkeypatch):
+    client = factory_client(tmp_path, monkeypatch)
+    h = {"Authorization": f"Bearer value-of-forwarder_key-{'x' * 32}", "X-TeamShift-Instance": "gw-0123456789ab"}
+    assert client.get("/bridge/phone/v1/health", headers=h).status_code == 401

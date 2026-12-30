@@ -239,7 +239,7 @@ def register(app: FastAPI, *, settings: BridgeSettings, store: Store,
         log.error("HERMES_PHONE_BRIDGE_OVERRIDES rejected: %s", exc)
     authn = auth.Authenticator(signing_key=settings.signing_key, auth_url=settings.auth_url,
                                overrides=overrides, clock=clock,
-                               timeout_s=settings.auth_timeout_s)
+                               timeout_s=settings.auth_timeout_s, forwarder_key=settings.forwarder_key)
     app.state.authenticator = authn
     ledger = Ledger(store)
     app.state.ledger = ledger
@@ -263,8 +263,11 @@ def register(app: FastAPI, *, settings: BridgeSettings, store: Store,
         # workspace only, so workspaces sharing an egress IP cannot lock each other out.
         authz = request.headers.get("authorization") or ""
         claimed = request.headers.get(auth.WORKSPACE_HEADER) or ""
+        instance = request.headers.get(auth.INSTANCE_HEADER) or ""
         counted = False
-        if authz.partition(" ")[2].strip().startswith(auth.USAGE_PREFIX):  # network lookup
+        if authn.forwarded(authz):  # the trusted front door: no I/O, the verified gw id it forwarded
+            ws, code = authn.check(authz, claimed, instance)
+        elif authz.partition(" ")[2].strip().startswith(auth.USAGE_PREFIX):  # network lookup
             if not authn.trusted(authz, claimed):
                 counted = True
                 if not by_client.hit(client_ip(request)):

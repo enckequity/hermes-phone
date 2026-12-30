@@ -4,6 +4,9 @@
    "hermes-bridge-v1|" + workspace))``. The bridge recomputes it (constant-time compare).
 2. A workspace's TeamShift usage token (``Bearer ts_usg_...`` plus ``X-TeamShift-Workspace``),
    checked against the auth service. Only successes are cached, for 10 minutes.
+3. The trusted front-door forwarder (enckequity/teamshift#8996): ``Bearer <forwarder key>`` (constant-time compare with the
+   ``forwarder_key`` credential) plus ``X-TeamShift-Instance: gw-<12 hex>``, which the front door sets after verifying the
+   workspace's own proof. The gw id is both the workspace and the allowance key. No forwarder key file: this path is off.
 
 Per-workspace overrides (``HERMES_PHONE_BRIDGE_OVERRIDES``, a JSON object or a path to one):
 ``{"<workspace>": {"daily_cap": 10, "timezone": "America/New_York", "disabled": true}}``.
@@ -34,6 +37,8 @@ USAGE_TOKEN_RE = re.compile(r"^ts_usg_[0-9a-f]{64}$")
 USAGE_WORKSPACE_RE = re.compile(r"^t-[0-9a-f]{10}$")
 USAGE_PREFIX = "ts_usg_"
 WORKSPACE_HEADER = "x-teamshift-workspace"
+INSTANCE_HEADER = "x-teamshift-instance"  # set only by the trusted front-door forwarder
+FORWARDER_KEY_MIN = 32  # a shorter forwarder key is treated as absent (the path stays off)
 CACHE_TTL_S = 600.0
 DENY_TTL_S = 60.0  # a refused usage token is not re-checked for a minute
 AUTH_GETS_PER_MIN = 120  # global budget of auth-service lookups
@@ -159,8 +164,14 @@ def caller_of(body: str) -> str:
 class Authenticator:
     def __init__(self, *, signing_key: str, auth_url: str, overrides: dict[str, dict],
                  clock: Callable[[], float], timeout_s: float = 5.0,
-                 http_get: Callable[[str, dict[str, str], float], int | tuple[int, str]] | None = None) -> None:
+                 http_get: Callable[[str, dict[str, str], float], int | tuple[int, str]] | None = None,
+                 forwarder_key: str = "") -> None:
         self.signing_key = signing_key
+        forwarder_key = (forwarder_key or "").strip()
+        if forwarder_key and len(forwarder_key) < FORWARDER_KEY_MIN:
+            log.error("forwarder_key shorter than %d characters: forwarded auth stays off", FORWARDER_KEY_MIN)
+            forwarder_key = ""
+        self.forwarder_key = forwarder_key
         self.auth_url = auth_url.strip()
         self.overrides = overrides
         self.clock = clock
@@ -175,7 +186,14 @@ class Authenticator:
         self._known: OrderedDict[str, float] = OrderedDict()
         self._known_lock = threading.Lock()
 
-    def check(self, authorization: str, workspace_header: str) -> tuple[Workspace | None, str]:
+    def forwarded(self, authorization: str) -> bool:
+        """True when the bearer is the trusted forwarder's key (constant-time; always False with no key configured)."""
+        if not self.forwarder_key or not authorization.lower().startswith("bearer "):
+            return False
+        return hmac.compare_digest(authorization[7:].strip().encode(), self.forwarder_key.encode())
+
+    def check(self, authorization: str, workspace_header: str,
+              instance_header: str = "") -> tuple[Workspace | None, str]:
         """``(workspace, "")`` or ``(None, code)`` with code ``unauthorized``,
         ``workspace_disabled``, ``auth_unavailable`` or ``rate_limited``. Blocking (may call
         the auth service)."""
@@ -183,13 +201,23 @@ class Authenticator:
             return None, "unauthorized"
         token = authorization[7:].strip()
         gateway = caller = ""
-        if token.startswith(USAGE_PREFIX):
+        if self.forwarded(authorization):
+            # The front door verified this workspace's proof; its gw id is the workspace and the allowance key. Calls use the
+            # shared line (no verified caller ID on this path).
+            instance = instance_header.strip()
+            if not GATEWAY_RE.match(instance):
+                return None, "unauthorized"
+            name = gateway = instance
+            code = ""
+        elif token.startswith(USAGE_PREFIX):
             name, code = self._usage(token, workspace_header.strip())
             if name is not None:
                 gateway = self._gateway.get(self._key(name, token), "")
                 caller = self._caller.get(self._key(name, token), "")
         else:
             name = verify_hmac(self.signing_key, token)
+            if name is not None and GATEWAY_RE.match(name):
+                name = None  # a gw id is a workspace only on the forwarder path, never through a minted token
             code = "" if name else "unauthorized"
         if name is None:
             return None, code
